@@ -128,6 +128,31 @@ fn transaction_drop_immediate_rollback() {
 }
 
 #[test]
+fn transaction_start_with_failed_batch_rolls_back() {
+    let mut a = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut b = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+
+    let pid: i32 = a.query_one("SELECT pg_backend_pid()", &[]).unwrap().get(0);
+
+    let error = a
+        .build_transaction()
+        .start_with("SELECT 1; SELECT 1/0")
+        .err()
+        .expect("the batch fails");
+    assert_eq!(error.code(), Some(&SqlState::DIVISION_BY_ZERO));
+
+    // The sync client writes only inside `block_on`, so an idle session here means the ROLLBACK
+    // was sent and answered before `start_with` returned.
+    let state: String = b
+        .query_one("SELECT state FROM pg_stat_activity WHERE pid = $1", &[&pid])
+        .unwrap()
+        .get(0);
+    assert_eq!(state, "idle");
+
+    a.simple_query("SELECT 1").unwrap();
+}
+
+#[test]
 fn nested_transactions() {
     let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
 

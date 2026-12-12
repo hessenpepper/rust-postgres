@@ -1,5 +1,6 @@
 use crate::connection::ConnectionRef;
 use crate::{Error, IsolationLevel, Transaction};
+use tokio_postgres::SimpleQueryMessage;
 
 /// A builder for database transactions.
 pub struct TransactionBuilder<'a> {
@@ -46,5 +47,25 @@ impl<'a> TransactionBuilder<'a> {
     pub fn start(mut self) -> Result<Transaction<'a>, Error> {
         let transaction = self.connection.block_on(self.builder.start())?;
         Ok(Transaction::new(self.connection, transaction))
+    }
+
+    /// Begins the transaction and runs `sql` in the same request as its `START TRANSACTION`.
+    ///
+    /// Like `tokio_postgres::TransactionBuilder::start_with`: on an error the ROLLBACK has been
+    /// sent and answered before this returns, so the session is idle
+    /// (`transaction_start_with_failed_batch_rolls_back`). `sql` must not end the transaction (a
+    /// `COMMIT` or `ROLLBACK` in it leaves a `Transaction` that takes itself to be open).
+    ///
+    /// # Warning
+    ///
+    /// As with `Client::simple_query`, `sql` takes no parameters. Prepared statements should be
+    /// used for any query which contains user-specified data. Do not form `sql` by string
+    /// concatenation of such data!
+    pub fn start_with(
+        mut self,
+        sql: &str,
+    ) -> Result<(Transaction<'a>, Vec<SimpleQueryMessage>), Error> {
+        let (transaction, messages) = self.connection.block_on(self.builder.start_with(sql))?;
+        Ok((Transaction::new(self.connection, transaction), messages))
     }
 }

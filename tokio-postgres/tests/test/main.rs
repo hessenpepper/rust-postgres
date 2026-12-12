@@ -662,6 +662,142 @@ async fn transaction_builder() {
 }
 
 #[tokio::test]
+async fn transaction_start_with() {
+    let mut client = connect("user=postgres").await;
+
+    let (transaction, messages) = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::Serializable)
+        .start_with(
+            "SHOW transaction_isolation; \
+             CREATE TEMPORARY TABLE foo (id INT); \
+             INSERT INTO foo VALUES (1); \
+             SELECT id FROM foo",
+        )
+        .await
+        .unwrap();
+
+    // No CommandComplete for START leads; the builder's options apply to the batch. SHOW's
+    // completion tag carries no row count, so it reads 0.
+    let shape: Vec<String> = messages
+        .iter()
+        .map(|m| match m {
+            SimpleQueryMessage::RowDescription(columns) => format!("columns {}", columns[0].name()),
+            SimpleQueryMessage::Row(row) => format!("row {}", row.get(0).unwrap_or("NULL")),
+            SimpleQueryMessage::CommandComplete(n) => format!("complete {n}"),
+            _ => "other".to_string(),
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            "columns transaction_isolation",
+            "row serializable",
+            "complete 0",
+            "complete 0",
+            "complete 1",
+            "columns id",
+            "row 1",
+            "complete 1",
+        ]
+    );
+
+    transaction.rollback().await.unwrap();
+
+    // The batch ran inside the transaction: its table went with the rollback.
+    let messages = client
+        .simple_query("SELECT to_regclass('pg_temp.foo')")
+        .await
+        .unwrap();
+    match &messages[1] {
+        SimpleQueryMessage::Row(row) => assert_eq!(row.get(0), None),
+        m => panic!("unexpected message {m:?}"),
+    }
+}
+
+#[tokio::test]
+async fn transaction_start_with_empty_sql() {
+    let mut client = connect("user=postgres").await;
+
+    let (transaction, messages) = client.build_transaction().start_with("").await.unwrap();
+    assert!(messages.is_empty(), "{messages:?}");
+    // The transaction is open: its id holds within it.
+    let ids = transaction
+        .simple_query("SELECT txid_current(); SELECT txid_current()")
+        .await
+        .unwrap();
+    let ids: Vec<&str> = ids
+        .iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(row) => row.get(0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+    transaction.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn transaction_start_with_future_cancellation() {
+    let mut client = connect("user=postgres").await;
+
+    for sql in ["SELECT 1", "SELECT 1/0"] {
+        for i in 0.. {
+            let done = {
+                let txn = client.build_transaction().start_with(sql);
+                let fut = Cancellable {
+                    fut: txn,
+                    polls_left: i,
+                };
+                fut.await.is_some()
+            };
+
+            assert!(!in_transaction(&client).await, "{sql}, {i} polls");
+
+            if done {
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn transaction_start_with_on_a_closed_connection() {
+    let (mut client, connection) = connect_raw("user=postgres").await.unwrap();
+    // The backend's end makes the connection fail; that is the case under test.
+    let connection = tokio::spawn(connection);
+    let killer = connect("user=postgres").await;
+
+    let pid = match &client
+        .simple_query("SELECT pg_backend_pid()")
+        .await
+        .unwrap()[1]
+    {
+        SimpleQueryMessage::Row(row) => row.get(0).unwrap().to_string(),
+        m => panic!("unexpected message {m:?}"),
+    };
+    killer
+        .batch_execute(&format!("SELECT pg_terminate_backend({pid})"))
+        .await
+        .unwrap();
+    let _ = time::timeout(Duration::from_secs(10), connection)
+        .await
+        .expect("the connection ends with its backend");
+    assert!(client.is_closed());
+
+    let result = time::timeout(
+        Duration::from_secs(10),
+        client.build_transaction().start_with("SELECT 1"),
+    )
+    .await
+    .expect("no hang on a closed connection");
+    assert!(result.is_err());
+    drop(result);
+    assert!(client.is_closed());
+}
+
+#[tokio::test]
 async fn copy_in() {
     let client = connect("user=postgres").await;
 
