@@ -186,6 +186,27 @@ impl<'a> Transaction<'a> {
         Ok(RowIter::new(self.connection.as_ref(), stream))
     }
 
+    /// Sends every statement without waiting for the ones before it, then waits for all of their
+    /// answers: one network round trip however many statements, each with a result of its own.
+    ///
+    /// Like `tokio_postgres::Transaction::query_typed_pipelined`, whose documentation says what
+    /// follows a failed statement. The outer error is of the batch and no statement: one could not
+    /// be encoded (none was sent), or the connection was lost before every statement was answered,
+    /// and then what the server did with each is not known
+    /// (`transaction_query_typed_pipelined_on_a_lost_connection`).
+    #[allow(clippy::type_complexity)]
+    pub fn query_typed_pipelined(
+        &mut self,
+        statements: &[(&str, &[(&(dyn ToSql + Sync), Type)])],
+    ) -> Result<Vec<Result<Vec<Row>, Error>>, Error> {
+        self.connection.block_on(
+            self.transaction
+                .as_ref()
+                .unwrap()
+                .query_typed_pipelined(statements),
+        )
+    }
+
     /// Binds parameters to a statement, creating a "portal".
     ///
     /// Portals can be used with the `query_portal` method to page through the results of a query without being forced

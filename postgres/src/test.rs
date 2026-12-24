@@ -153,6 +153,48 @@ fn transaction_start_with_failed_batch_rolls_back() {
 }
 
 #[test]
+fn transaction_query_typed_pipelined() {
+    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut transaction = client.transaction().unwrap();
+
+    let results = transaction
+        .query_typed_pipelined(&[
+            ("SAVEPOINT part", &[]),
+            ("SELECT $1", &[(&7i32, Type::INT4)]),
+            ("SELECT 1 / $1", &[(&0i32, Type::INT4)]),
+            ("RELEASE SAVEPOINT part", &[]),
+        ])
+        .unwrap();
+    assert!(results[0].as_ref().unwrap().is_empty());
+    assert_eq!(results[1].as_ref().unwrap()[0].get::<_, i32>(0), 7);
+    let code = |i: usize| results[i].as_ref().unwrap_err().code().unwrap().clone();
+    assert_eq!(code(2), SqlState::DIVISION_BY_ZERO);
+    assert_eq!(code(3), SqlState::IN_FAILED_SQL_TRANSACTION);
+
+    transaction.batch_execute("ROLLBACK TO part").unwrap();
+    transaction.query_one("SELECT 1", &[]).unwrap();
+    assert!(transaction.query_typed_pipelined(&[]).unwrap().is_empty());
+}
+
+#[test]
+fn transaction_query_typed_pipelined_on_a_lost_connection() {
+    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut transaction = client.transaction().unwrap();
+
+    let error = transaction
+        .query_typed_pipelined(&[
+            ("SELECT 1", &[]),
+            ("SELECT pg_terminate_backend(pg_backend_pid())", &[]),
+            ("SELECT 2", &[]),
+        ])
+        .err()
+        .expect("the connection ended before the last statement was answered");
+    assert!(error.is_closed(), "{error:?}");
+    drop(transaction);
+    assert!(client.is_closed());
+}
+
+#[test]
 fn nested_transactions() {
     let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
 

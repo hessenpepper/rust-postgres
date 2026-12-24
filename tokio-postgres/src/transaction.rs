@@ -171,6 +171,35 @@ impl<'a> Transaction<'a> {
         self.client.query_typed_raw(query, params).await
     }
 
+    /// Sends every statement without waiting for the ones before it, then waits for all of their
+    /// answers: one network round trip however many statements. Each statement is the text and
+    /// typed parameters of `query_typed`, and is a request of its own (Parse, Bind, Describe,
+    /// Execute, Sync), run by the server in the order given.
+    ///
+    /// The result holds each statement's own, in that order: its rows (none for one that returns
+    /// none) or its error. When a statement fails the server refuses the ones after it (SQLSTATE
+    /// 25P02, "current transaction is aborted"), so the first error is the cause (the test
+    /// `transaction_query_typed_pipelined_gives_each_statement_its_own_result`). The exception is a
+    /// statement that ends the failed state, a `ROLLBACK` or a `ROLLBACK TO`: it runs, so do not
+    /// send one behind a statement that may fail.
+    ///
+    /// The outer error is of the batch and no statement: one of them could not be encoded, and then
+    /// none was sent (the test `transaction_query_typed_pipelined_sends_all_or_none`), or the
+    /// connection was closed before they were sent. A connection that ends later is an error in
+    /// the results here, for each statement not answered; `postgres`, which drives the connection
+    /// itself, reports it as the outer error.
+    ///
+    /// Give statements whose columns are of built-in types. Another type is looked up on its first
+    /// use, as `query_typed` does, by requests that follow the whole batch: they cost trips of their
+    /// own, and fail when a later statement of the batch failed the transaction.
+    #[allow(clippy::type_complexity)]
+    pub async fn query_typed_pipelined(
+        &self,
+        statements: &[(&str, &[(&(dyn ToSql + Sync), Type)])],
+    ) -> Result<Vec<Result<Vec<Row>, Error>>, Error> {
+        query::query_typed_pipelined(self.client.inner(), statements).await
+    }
+
     /// Like `Client::execute`.
     pub async fn execute<T>(
         &self,

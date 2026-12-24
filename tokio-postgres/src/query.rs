@@ -2,11 +2,12 @@ use crate::client::{InnerClient, Responses};
 use crate::codec::FrontendMessage;
 use crate::connection::RequestMessages;
 use crate::prepare::get_type;
-use crate::types::{BorrowToSql, IsNull};
+use crate::types::{BorrowToSql, IsNull, ToSql};
 use crate::{Column, Error, Portal, Row, Statement};
 use bytes::{Bytes, BytesMut};
 use fallible_iterator::FallibleIterator;
-use futures_util::Stream;
+use futures_util::future::join_all;
+use futures_util::{Stream, TryStreamExt};
 use log::{Level, debug, log_enabled};
 use pin_project_lite::pin_project;
 use postgres_protocol::message::backend::{CommandCompleteBody, Message};
@@ -68,23 +69,67 @@ where
     P: BorrowToSql,
     I: IntoIterator<Item = (P, Type)>,
 {
-    let buf = {
-        let params = params.into_iter().collect::<Vec<_>>();
-        let param_oids = params.iter().map(|(_, t)| t.oid()).collect::<Vec<_>>();
+    let buf = encode_typed(client, query, params)?;
+    let responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+    typed_rows(client, responses).await
+}
 
-        client.with_buf(|buf| {
-            frontend::parse("", query, param_oids, buf).map_err(Error::parse)?;
-            encode_bind_raw("", params, "", buf)?;
-            frontend::describe(b'S', "", buf).map_err(Error::encode)?;
-            frontend::execute("", 0, buf).map_err(Error::encode)?;
-            frontend::sync(buf);
+/// `Transaction::query_typed_pipelined`: every statement encoded, then every one sent, then every
+/// answer read.
+#[allow(clippy::type_complexity)]
+pub async fn query_typed_pipelined(
+    client: &Arc<InnerClient>,
+    statements: &[(&str, &[(&(dyn ToSql + Sync), Type)])],
+) -> Result<Vec<Result<Vec<Row>, Error>>, Error> {
+    // Encoded before the first is sent, so a statement that cannot be encoded sends nothing
+    // (`transaction_query_typed_pipelined_sends_all_or_none`).
+    let bufs = statements
+        .iter()
+        .map(|(query, params)| {
+            encode_typed(client, query, params.iter().map(|(v, t)| (*v, t.clone())))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let responses = bufs
+        .into_iter()
+        .map(|buf| client.send(RequestMessages::Single(FrontendMessage::Raw(buf))))
+        .collect::<Result<Vec<_>, _>>()?;
 
-            Ok(buf.split().freeze())
-        })?
-    };
+    // Read together, not one after the other: a statement whose column types are looked up waits
+    // for an answer that comes after those of the statements behind it, and the connection reads
+    // no further than an answer nobody takes
+    // (`transaction_query_typed_pipelined_looks_up_a_type`).
+    Ok(join_all(
+        responses.into_iter().map(|responses| async move {
+            typed_rows(client, responses).await?.try_collect().await
+        }),
+    )
+    .await)
+}
 
-    let mut responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+fn encode_typed<P, I>(client: &InnerClient, query: &str, params: I) -> Result<Bytes, Error>
+where
+    P: BorrowToSql,
+    I: IntoIterator<Item = (P, Type)>,
+{
+    let params = params.into_iter().collect::<Vec<_>>();
+    let param_oids = params.iter().map(|(_, t)| t.oid()).collect::<Vec<_>>();
 
+    client.with_buf(|buf| {
+        frontend::parse("", query, param_oids, buf).map_err(Error::parse)?;
+        encode_bind_raw("", params, "", buf)?;
+        frontend::describe(b'S', "", buf).map_err(Error::encode)?;
+        frontend::execute("", 0, buf).map_err(Error::encode)?;
+        frontend::sync(buf);
+
+        Ok(buf.split().freeze())
+    })
+}
+
+/// The rows a request of [`encode_typed`] is answered with.
+async fn typed_rows(
+    client: &Arc<InnerClient>,
+    mut responses: Responses,
+) -> Result<RowStream, Error> {
     loop {
         match responses.next().await? {
             Message::ParseComplete | Message::BindComplete | Message::ParameterDescription(_) => {}

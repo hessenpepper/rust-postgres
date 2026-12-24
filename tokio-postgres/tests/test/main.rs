@@ -9,7 +9,9 @@ use std::future::{self, Future};
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::time;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::tls::{NoTls, NoTlsStream};
@@ -1426,6 +1428,198 @@ async fn query_typed_with_transaction() {
         .await
         .unwrap();
     assert_eq!(updated_rows.len(), 0);
+}
+
+#[tokio::test]
+async fn transaction_query_typed_pipelined_gives_each_statement_its_own_result() {
+    let mut client = connect("user=postgres").await;
+    client
+        .batch_execute("CREATE TEMPORARY TABLE foo (id INT4)")
+        .await
+        .unwrap();
+    let transaction = client.transaction().await.unwrap();
+
+    let results = transaction
+        .query_typed_pipelined(&[
+            (
+                "INSERT INTO foo VALUES ($1), ($2) RETURNING id",
+                &[(&1i32, Type::INT4), (&2i32, Type::INT4)],
+            ),
+            ("UPDATE foo SET id = id + $1", &[(&10i32, Type::INT4)]),
+            ("SELECT id, $1 FROM foo ORDER BY id", &[(&"x", Type::TEXT)]),
+        ])
+        .await
+        .unwrap();
+    let rows: Vec<Vec<(i32, usize)>> = results
+        .iter()
+        .map(|r| {
+            let rows = r.as_ref().unwrap();
+            rows.iter().map(|row| (row.get(0), row.len())).collect()
+        })
+        .collect();
+    assert_eq!(rows, [vec![(1, 1), (2, 1)], vec![], vec![(11, 2), (12, 2)]]);
+
+    let results = transaction
+        .query_typed_pipelined(&[
+            ("SAVEPOINT part", &[]),
+            ("INSERT INTO foo VALUES ($1)", &[(&3i32, Type::INT4)]),
+            ("SELECT 1 / $1", &[(&0i32, Type::INT4)]),
+            ("INSERT INTO foo VALUES ($1)", &[(&4i32, Type::INT4)]),
+            ("RELEASE SAVEPOINT part", &[]),
+        ])
+        .await
+        .unwrap();
+    let codes: Vec<Option<SqlState>> = results
+        .iter()
+        .map(|r| r.as_ref().err().map(|e| e.code().unwrap().clone()))
+        .collect();
+    let refused = Some(SqlState::IN_FAILED_SQL_TRANSACTION);
+    assert_eq!(
+        codes,
+        [
+            None,
+            None,
+            Some(SqlState::DIVISION_BY_ZERO),
+            refused.clone(),
+            refused
+        ]
+    );
+
+    // The savepoint sent with them takes back what ran, and the transaction goes on.
+    transaction
+        .batch_execute("ROLLBACK TO SAVEPOINT part")
+        .await
+        .unwrap();
+    let rows = transaction
+        .query("SELECT id FROM foo ORDER BY id", &[])
+        .await
+        .unwrap();
+    let ids: Vec<i32> = rows.iter().map(|r| r.get(0)).collect();
+    assert_eq!(ids, [11, 12]);
+}
+
+/// The server's answers are held back until all three statements have arrived: a call that waited
+/// for one before it sent the next would never end.
+#[tokio::test]
+async fn transaction_query_typed_pipelined_waits_once() {
+    const SYNC: &[u8] = b"S\0\0\0\x04";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // How many Syncs must have been sent before the server's next answer is passed on.
+    let (need, needed) = watch::channel(0);
+    let (sent, seen) = watch::channel(0);
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let server = TcpStream::connect("127.0.0.1:5433").await.unwrap();
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        tokio::spawn(async move {
+            let mut all = vec![];
+            let mut buf = [0; 4096];
+            loop {
+                let n = from_client.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                all.extend_from_slice(&buf[..n]);
+                let syncs = all.windows(SYNC.len()).filter(|w| *w == SYNC).count();
+                sent.send_replace(syncs);
+                to_server.write_all(&buf[..n]).await.unwrap();
+            }
+        });
+        let mut seen = seen;
+        let mut buf = [0; 4096];
+        loop {
+            let n = from_server.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            let need = *needed.borrow();
+            if seen.wait_for(|n| *n >= need).await.is_err() {
+                return;
+            }
+            to_client.write_all(&buf[..n]).await.unwrap();
+        }
+    });
+
+    let socket = TcpStream::connect(addr).await.unwrap();
+    let config = "user=postgres".parse::<Config>().unwrap();
+    let (mut client, connection) = config.connect_raw(socket, NoTls).await.unwrap();
+    tokio::spawn(connection.map(|_| ()));
+    let transaction = client.transaction().await.unwrap();
+
+    // Nothing sent so far has a Sync: signing in and BEGIN have none.
+    need.send_replace(3);
+    let results = time::timeout(
+        Duration::from_secs(20),
+        transaction.query_typed_pipelined(&[
+            ("SELECT $1", &[(&1i32, Type::INT4)]),
+            ("SELECT $1", &[(&2i32, Type::INT4)]),
+            ("SELECT $1", &[(&3i32, Type::INT4)]),
+        ]),
+    )
+    .await
+    .expect("the statements were not sent together")
+    .unwrap();
+    let values: Vec<i32> = results
+        .iter()
+        .map(|r| r.as_ref().unwrap()[0].get(0))
+        .collect();
+    assert_eq!(values, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn transaction_query_typed_pipelined_sends_all_or_none() {
+    let mut client = connect("user=postgres").await;
+    client
+        .batch_execute("CREATE TEMPORARY TABLE foo (id INT4)")
+        .await
+        .unwrap();
+    let transaction = client.transaction().await.unwrap();
+
+    // A string is not sent as an INT4: the second statement cannot be encoded.
+    transaction
+        .query_typed_pipelined(&[
+            ("INSERT INTO foo VALUES ($1)", &[(&1i32, Type::INT4)]),
+            ("INSERT INTO foo VALUES ($1)", &[(&"2", Type::INT4)]),
+        ])
+        .await
+        .err()
+        .expect("the batch is refused");
+
+    let row = transaction
+        .query_one("SELECT count(*) FROM foo", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 0);
+}
+
+/// A column of a type not built in is looked up while a later statement's many rows come in.
+#[tokio::test]
+async fn transaction_query_typed_pipelined_looks_up_a_type() {
+    let mut client = connect("user=postgres").await;
+    client
+        .batch_execute("CREATE TYPE pg_temp.pipelined_mood AS ENUM ('ok')")
+        .await
+        .unwrap();
+    let transaction = client.transaction().await.unwrap();
+
+    let results = time::timeout(
+        Duration::from_secs(20),
+        transaction.query_typed_pipelined(&[
+            ("SELECT 'ok'::pg_temp.pipelined_mood", &[]),
+            (
+                "SELECT repeat('x', 100) FROM generate_series(1, 20000)",
+                &[],
+            ),
+        ]),
+    )
+    .await
+    .expect("the look-up waits for an answer nobody reads")
+    .unwrap();
+    let mood = results[0].as_ref().unwrap();
+    assert_eq!(mood[0].columns()[0].type_().name(), "pipelined_mood");
+    assert_eq!(results[1].as_ref().unwrap().len(), 20000);
 }
 
 #[tokio::test]
